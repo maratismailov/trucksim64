@@ -5,12 +5,14 @@
 #include <stdbool.h>
 #include "../sim/economy.h"
 
-#define SAVE_MAGIC       0x34365354u // 'TS64'
-#define SAVE_VERSION     1u
-#define SAVE_FLAG_ACTIVE (1u << 0)
+#define SAVE_MAGIC          0x34365354u // 'TS64'
+#define SAVE_VERSION        1u
+#define SAVE_FLAG_ACTIVE    (1u << 0)
+#define SAVE_FLAG_MUSIC_OFF (1u << 1)
 
 typedef struct {
     bool     has_active_job;
+    bool     music_muted;
     uint32_t job_seed;
     uint8_t  job_biome;
     uint8_t  job_cargo_tons;
@@ -52,7 +54,7 @@ typedef struct {
     float    cur_fuel;
     float    time_of_day;
     uint8_t  camera_mode;
-    uint8_t  reserved[23];
+    uint8_t  reserved[27];
 
     uint32_t crc32;
 } SaveData;

@@ -1,14 +1,18 @@
 #include "save.h"
-#include <libdragon.h>
+#include "../platform.h"
+#include <ultra64.h>
 #include <string.h>
 
-#define SLOT_SIZE_BYTES 256u
-#define SLOT_A_OFFSET   0u
-#define SLOT_B_OFFSET   256u
+/* EEPROM 4Kbit = 512 bytes = 64 blocks of 8 bytes */
+#define SLOT_A_BLOCK 0u
+#define SLOT_B_BLOCK 32u /* Byte offset 256 */
+
+_Static_assert((sizeof(SaveData) % 8u) == 0u, "SaveData must be 8-byte aligned for EEPROM");
+_Static_assert(sizeof(SaveData) <= 256u, "SaveData must fit in 256-byte EEPROM slot");
 
 static bool     g_eeprom_ok = false;
 static uint32_t g_last_seq  = 0;
-static int      g_last_slot = -1; // 0 = A, 1 = B
+static int      g_last_slot = -1; /* 0 = A, 1 = B */
 
 static uint32_t calc_crc32(const uint8_t *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
@@ -30,8 +34,8 @@ static bool validate_slot(const SaveData *s) {
 }
 
 bool save_init(void) {
-    eeprom_type_t type = eeprom_present();
-    g_eeprom_ok = (type == EEPROM_4K || type == EEPROM_16K);
+    s32 type = osEepromProbe(platform_get_si_mq());
+    g_eeprom_ok = (type == EEPROM_TYPE_4K || type == EEPROM_TYPE_16K);
     g_last_seq = 0;
     g_last_slot = -1;
     return g_eeprom_ok;
@@ -48,8 +52,9 @@ bool save_load(PlayerProfile *profile, ActiveJobSave *active_job) {
     memset(&slot_a, 0, sizeof(slot_a));
     memset(&slot_b, 0, sizeof(slot_b));
 
-    eeprom_read_bytes((uint8_t *)&slot_a, SLOT_A_OFFSET, sizeof(SaveData));
-    eeprom_read_bytes((uint8_t *)&slot_b, SLOT_B_OFFSET, sizeof(SaveData));
+    OSMesgQueue *si_mq = platform_get_si_mq();
+    osEepromLongRead(si_mq, SLOT_A_BLOCK, (u8 *)&slot_a, (int)sizeof(SaveData));
+    osEepromLongRead(si_mq, SLOT_B_BLOCK, (u8 *)&slot_b, (int)sizeof(SaveData));
 
     bool ok_a = validate_slot(&slot_a);
     bool ok_b = validate_slot(&slot_b);
@@ -87,6 +92,7 @@ bool save_load(PlayerProfile *profile, ActiveJobSave *active_job) {
     if (active_job) {
         memset(active_job, 0, sizeof(*active_job));
         active_job->has_active_job = (best->flags & SAVE_FLAG_ACTIVE) != 0u;
+        active_job->music_muted    = (best->flags & SAVE_FLAG_MUSIC_OFF) != 0u;
         active_job->job_seed       = best->job_seed;
         active_job->job_biome      = best->job_biome;
         active_job->job_cargo_tons = best->job_cargo_tons;
@@ -113,6 +119,9 @@ bool save_write(const PlayerProfile *profile, const ActiveJobSave *active_job) {
     data.magic    = SAVE_MAGIC;
     data.version  = SAVE_VERSION;
     data.flags    = (active_job && active_job->has_active_job) ? SAVE_FLAG_ACTIVE : 0u;
+    if (active_job && active_job->music_muted) {
+        data.flags |= SAVE_FLAG_MUSIC_OFF;
+    }
     data.save_seq = g_last_seq;
 
     data.money          = profile->money;
@@ -140,20 +149,21 @@ bool save_write(const PlayerProfile *profile, const ActiveJobSave *active_job) {
 
     data.crc32 = calc_crc32((const uint8_t *)&data, sizeof(SaveData) - sizeof(uint32_t));
 
-    // Alternate between slot A and slot B for power-loss safety
+    /* Alternate between slot A and slot B for power-loss safety */
     int next_slot = (g_last_slot == 0) ? 1 : 0;
-    size_t offset = (next_slot == 0) ? SLOT_A_OFFSET : SLOT_B_OFFSET;
-    eeprom_write_bytes((const uint8_t *)&data, offset, sizeof(SaveData));
+    u8 block = (next_slot == 0) ? SLOT_A_BLOCK : SLOT_B_BLOCK;
+    osEepromLongWrite(platform_get_si_mq(), block, (u8 *)&data, (int)sizeof(SaveData));
     g_last_slot = next_slot;
     return true;
 }
 
 bool save_erase(void) {
     if (!g_eeprom_ok) return false;
-    uint8_t zeros[sizeof(SaveData)];
+    u8 zeros[sizeof(SaveData)];
     memset(zeros, 0, sizeof(zeros));
-    eeprom_write_bytes(zeros, SLOT_A_OFFSET, sizeof(zeros));
-    eeprom_write_bytes(zeros, SLOT_B_OFFSET, sizeof(zeros));
+    OSMesgQueue *si_mq = platform_get_si_mq();
+    osEepromLongWrite(si_mq, SLOT_A_BLOCK, zeros, (int)sizeof(zeros));
+    osEepromLongWrite(si_mq, SLOT_B_BLOCK, zeros, (int)sizeof(zeros));
     g_last_seq = 0;
     g_last_slot = -1;
     return true;

@@ -3,7 +3,7 @@
 #include <math.h>
 #include <string.h>
 
-#define MACRO_STEP 8u // Control node every 8 segments (160m)
+#define MACRO_STEP 6u // Control node every 6 segments (120m) for livelier winding curves
 
 static float smoothstep(float t) {
     if (t <= 0.0f) return 0.0f;
@@ -27,62 +27,166 @@ bool road_is_gas_station_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_id
     return false;
 }
 
+bool road_is_gas_zone_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
+    for (int d = -2; d <= 2; d++) {
+        int64_t check = (int64_t)seg_idx + d;
+        if (check >= 0 && road_is_gas_station_seg(seed, total_segs, (uint32_t)check)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool road_is_gas_sign_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
     // Sign placed 25 segments (500m) ahead of gas station
     return road_is_gas_station_seg(seed, total_segs, seg_idx + 25u);
 }
 
+static bool near_gas_station(uint32_t seed, uint32_t total_segs, uint32_t seg_idx, int radius) {
+    for (int d = -radius; d <= radius; d++) {
+        int64_t c = (int64_t)seg_idx + d;
+        if (c >= 0 && road_is_gas_station_seg(seed, total_segs, (uint32_t)c)) return true;
+    }
+    return false;
+}
+
+static uint32_t overpass_seg_in_block(uint32_t seed, uint32_t block_idx) {
+    uint32_t h = hash_2d(seed ^ 0x0AE4BA55u, block_idx);
+    return block_idx * 150u + 58u + (h % 34u);
+}
+
+bool road_is_overpass_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
+    if (seg_idx < 30u) return false;
+    if (total_segs > 0u && seg_idx + 20u >= total_segs) return false;
+    uint32_t block = (seg_idx >= 50u) ? ((seg_idx - 50u) / 150u) : 0u;
+    bool hit = (overpass_seg_in_block(seed, block) == seg_idx) ||
+               (block > 0u && overpass_seg_in_block(seed, block - 1u) == seg_idx);
+    if (!hit) return false;
+    return !near_gas_station(seed, total_segs, seg_idx, 12);
+}
+
+static bool near_overpass(uint32_t seed, uint32_t total_segs, uint32_t seg_idx, int radius) {
+    for (int d = -radius; d <= radius; d++) {
+        int64_t c = (int64_t)seg_idx + d;
+        if (c >= 0 && road_is_overpass_seg(seed, total_segs, (uint32_t)c)) return true;
+    }
+    return false;
+}
+
+static uint32_t intersection_seg_in_block(uint32_t seed, uint32_t block_idx) {
+    uint32_t h = hash_2d(seed ^ 0xC40551A0u, block_idx);
+    return block_idx * 120u + 26u + (h % 32u);
+}
+
+bool road_is_intersection_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
+    if (seg_idx < 18u) return false;
+    if (total_segs > 0u && seg_idx + 18u >= total_segs) return false;
+    uint32_t block = (seg_idx >= 20u) ? ((seg_idx - 20u) / 120u) : 0u;
+    bool hit = (intersection_seg_in_block(seed, block) == seg_idx) ||
+               (block > 0u && intersection_seg_in_block(seed, block - 1u) == seg_idx);
+    if (!hit) return false;
+    if (near_gas_station(seed, total_segs, seg_idx, 10)) return false;
+    if (near_overpass(seed, total_segs, seg_idx, 10)) return false;
+    return true;
+}
+
+static bool near_intersection(uint32_t seed, uint32_t total_segs, uint32_t seg_idx, int radius) {
+    for (int d = -radius; d <= radius; d++) {
+        int64_t c = (int64_t)seg_idx + d;
+        if (c >= 0 && road_is_intersection_seg(seed, total_segs, (uint32_t)c)) return true;
+    }
+    return false;
+}
+
+static uint32_t gantry_seg_in_block(uint32_t seed, uint32_t block_idx) {
+    uint32_t h = hash_2d(seed ^ 0x6A474123u, block_idx);
+    return block_idx * 78u + 14u + (h % 24u);
+}
+
+bool road_is_gantry_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
+    if (seg_idx < 12u) return false;
+    if (total_segs > 0u && seg_idx + 14u >= total_segs) return false;
+    uint32_t block = (seg_idx >= 12u) ? ((seg_idx - 12u) / 78u) : 0u;
+    bool hit = (gantry_seg_in_block(seed, block) == seg_idx) ||
+               (block > 0u && gantry_seg_in_block(seed, block - 1u) == seg_idx);
+    if (!hit) return false;
+    if (near_gas_station(seed, total_segs, seg_idx, 8)) return false;
+    if (near_overpass(seed, total_segs, seg_idx, 8)) return false;
+    if (near_intersection(seed, total_segs, seg_idx, 6)) return false;
+    return true;
+}
+
 float road_seg_pullout_width(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
-    // Pullout spans [gas_seg - 3, gas_seg + 3], smooth ramp on edges
+    float best = 0.0f;
+    // Gas station pullout spans [gas_seg - 3, gas_seg + 3]
     for (int d = -3; d <= 3; d++) {
         int64_t check = (int64_t)seg_idx + d;
         if (check >= 0 && road_is_gas_station_seg(seed, total_segs, (uint32_t)check)) {
             int ad = (d < 0) ? -d : d;
-            if (ad <= 1) return ROAD_PULLOUT_EXTRA;
-            if (ad == 2) return ROAD_PULLOUT_EXTRA * 0.65f;
-            return ROAD_PULLOUT_EXTRA * 0.25f;
+            float w = (ad <= 1) ? ROAD_PULLOUT_EXTRA : ((ad == 2) ? ROAD_PULLOUT_EXTRA * 0.65f : ROAD_PULLOUT_EXTRA * 0.25f);
+            if (w > best) best = w;
         }
     }
-    return 0.0f;
+    // Overpass interchange right-side deceleration/exit ramp flare
+    for (int d = -3; d <= 2; d++) {
+        int64_t check = (int64_t)seg_idx + d;
+        if (check >= 0 && road_is_overpass_seg(seed, total_segs, (uint32_t)check)) {
+            int ad = (d < 0) ? -d : d;
+            float w = (ad <= 1) ? (ROAD_PULLOUT_EXTRA * 0.72f) : (ROAD_PULLOUT_EXTRA * 0.32f);
+            if (w > best) best = w;
+        }
+    }
+    return best;
 }
 
 static float node_curvature(uint32_t seed, uint32_t node_idx) {
     // Keep start straight
     if (node_idx < 2u) return 0.0f;
     uint32_t h = hash_2d(seed ^ 0x2C0A4B11u, node_idx);
-    // 30% straight stretches for relaxing pacing
-    if ((h & 0xFFu) < 76u) return 0.0f;
+    // ~18% straight stretches for pacing, otherwise winding northern highway curves
+    if ((h & 0xFFu) < 46u) return 0.0f;
     float v = hash_fs1(hash_u32(h));
-    // Gentle highway curve: max ~0.0042 rad/m (radius ~240m)
-    return v * 0.0042f;
+    // Push curvature away from near-zero so turns feel intentional (radius ~135m..420m)
+    float mag = 0.28f + 0.72f * fabsf(v);
+    float signed_v = (v >= 0.0f) ? mag : -mag;
+    return signed_v * 0.0074f;
 }
 
 static float node_grade(uint32_t seed, uint32_t node_idx) {
     if (node_idx < 2u) return 0.0f;
     uint32_t h = hash_2d(seed ^ 0x6F1E9327u, node_idx);
-    if ((h & 0xFFu) < 70u) return 0.0f;
+    if ((h & 0xFFu) < 52u) return 0.0f;
     float v = hash_fs1(hash_u32(h));
-    // Smooth hills: up to +/- 6.2% grade
-    return v * 0.062f;
+    // Rolling hills: up to +/- 7.0% grade
+    return v * 0.070f;
 }
 
 float road_seg_curvature(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
-    // Flatten around start, finish depot, and gas station pullouts
+    // Flatten around start, finish depot, gas pullouts, interchanges, and intersections
     if (seg_idx < 6u) return 0.0f;
     if (total_segs > 0u && seg_idx + 12u >= total_segs) return 0.0f;
     if (road_seg_pullout_width(seed, total_segs, seg_idx) > 0.01f) return 0.0f;
+    if (near_intersection(seed, total_segs, seg_idx, 2)) return 0.0f;
+    if (near_overpass(seed, total_segs, seg_idx, 2)) return 0.0f;
 
     uint32_t n0 = seg_idx / MACRO_STEP;
     float t = smoothstep((float)(seg_idx % MACRO_STEP) / (float)MACRO_STEP);
     float k0 = node_curvature(seed, n0);
     float k1 = node_curvature(seed, n0 + 1u);
-    return k0 + (k1 - k0) * t;
+    float base_k = k0 + (k1 - k0) * t;
+
+    // Gentle secondary S-weave modulation so long arcs breathe naturally
+    float phase = (float)seg_idx * 0.19f + hash_f01(seed ^ 0x11223344u) * 6.2831853f;
+    float weave = sinf(phase) * 0.0014f;
+    return base_k + weave;
 }
 
 float road_seg_grade(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
     if (seg_idx < 6u) return 0.0f;
     if (total_segs > 0u && seg_idx + 12u >= total_segs) return 0.0f;
     if (road_seg_pullout_width(seed, total_segs, seg_idx) > 0.01f) return 0.0f;
+    if (near_intersection(seed, total_segs, seg_idx, 2)) return 0.0f;
+    if (near_overpass(seed, total_segs, seg_idx, 2)) return 0.0f;
 
     uint32_t n0 = seg_idx / MACRO_STEP;
     float t = smoothstep((float)(seg_idx % MACRO_STEP) / (float)MACRO_STEP);
@@ -91,44 +195,117 @@ float road_seg_grade(uint32_t seed, uint32_t total_segs, uint32_t seg_idx) {
     return g0 + (g1 - g0) * t;
 }
 
-static void fill_props(RoadSample *s, uint32_t seed, BiomeId biome) {
+static void fill_props(RoadSample *s, uint32_t seed, uint32_t total_segs, BiomeId biome) {
     const BiomeConfig *bc = biome_get(biome);
-    s->props[0].kind = PROP_NONE;
-    s->props[1].kind = PROP_NONE;
+    for (int i = 0; i < ROAD_MAX_PROPS_PER_SEG; i++) {
+        s->props[i].kind = PROP_NONE;
+    }
 
-    // Keep gas pullout right side clear of trees
-    bool clear_right = (s->pullout_width > 0.1f) || s->is_gas_sign || s->is_depot_end;
+    // Keep intersections & overpass footprints clear of trees/poles/buildings
+    bool in_struct = s->is_intersection || s->is_overpass || s->is_depot_end ||
+                     near_intersection(seed, total_segs, s->seg_idx, 1) ||
+                     near_overpass(seed, total_segs, s->seg_idx, 1);
+    bool clear_right = in_struct || (s->pullout_width > 0.1f) || s->is_gas_sign || s->is_gantry;
+    bool clear_left  = in_struct || s->is_gantry;
 
+    // Slots 0 & 1: Left & right nature / landmarks (pines, birches, bushes, rocks, cabins, red barns)
     for (int side = 0; side < 2; side++) {
+        if (side == 0 && clear_left) continue;
         if (side == 1 && clear_right) continue;
         uint32_t h = hash_3d(seed ^ 0xA11CE55u, s->seg_idx, (uint32_t)side);
         float roll = hash_f01(h);
-        if (roll < bc->tree_density) {
-            s->props[side].kind = PROP_PINE;
-            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 2.8f + hash_f01(hash_u32(h + 1u)) * 13.0f;
+        float r2   = hash_f01(hash_u32(h + 1u));
+        float r3   = hash_f01(hash_u32(h + 2u));
+        float r4   = hash_f01(hash_u32(h + 3u));
+
+        if (roll < 0.032f && s->seg_idx > 12u) {
+            // Nordic red farmhouse barn
+            s->props[side].kind    = PROP_BARN;
+            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 9.5f + r2 * 6.5f;
             s->props[side].lateral = (side == 0) ? -dist : dist;
-            s->props[side].scale = 0.85f + hash_f01(hash_u32(h + 2u)) * 0.55f;
-            s->props[side].yaw = hash_f01(hash_u32(h + 3u)) * 6.2831853f;
-        } else if (roll < bc->tree_density + bc->rock_density * 0.5f) {
-            s->props[side].kind = PROP_ROCK;
-            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 2.2f + hash_f01(hash_u32(h + 1u)) * 9.0f;
+            s->props[side].scale   = 0.90f + r3 * 0.22f;
+            s->props[side].yaw     = (side == 0) ? 1.5707963f : -1.5707963f;
+        } else if (roll < 0.072f && s->seg_idx > 10u) {
+            // Cozy timber cabin with warm lit windows
+            s->props[side].kind    = PROP_CABIN;
+            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 8.5f + r2 * 6.0f;
             s->props[side].lateral = (side == 0) ? -dist : dist;
-            s->props[side].scale = 0.75f + hash_f01(hash_u32(h + 2u)) * 0.85f;
-            s->props[side].yaw = hash_f01(hash_u32(h + 3u)) * 6.2831853f;
+            s->props[side].scale   = 0.90f + r3 * 0.25f;
+            s->props[side].yaw     = (side == 0) ? 1.5707963f : -1.5707963f;
+        } else if (roll < 0.072f + bc->tree_density * 0.45f) {
+            s->props[side].kind    = PROP_PINE;
+            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 2.8f + r2 * 13.0f;
+            s->props[side].lateral = (side == 0) ? -dist : dist;
+            s->props[side].scale   = 0.85f + r3 * 0.55f;
+            s->props[side].yaw     = r4 * 6.2831853f;
+        } else if (roll < 0.072f + bc->tree_density * 0.78f) {
+            s->props[side].kind    = PROP_BIRCH;
+            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 2.5f + r2 * 11.5f;
+            s->props[side].lateral = (side == 0) ? -dist : dist;
+            s->props[side].scale   = 0.85f + r3 * 0.45f;
+            s->props[side].yaw     = r4 * 6.2831853f;
+        } else if (roll < 0.072f + bc->tree_density * 0.92f) {
+            s->props[side].kind    = PROP_BUSH;
+            float dist = ROAD_HALF_WIDTH + 2.2f + r2 * 5.5f;
+            s->props[side].lateral = (side == 0) ? -dist : dist;
+            s->props[side].scale   = 0.80f + r3 * 0.60f;
+            s->props[side].yaw     = r4 * 6.2831853f;
+        } else if (roll < 0.072f + bc->tree_density * 0.92f + bc->rock_density * 0.55f) {
+            s->props[side].kind    = PROP_ROCK;
+            float dist = ROAD_HALF_WIDTH + ROAD_SHOULDER_WIDTH + 2.0f + r2 * 9.0f;
+            s->props[side].lateral = (side == 0) ? -dist : dist;
+            s->props[side].scale   = 0.75f + r3 * 0.85f;
+            s->props[side].yaw     = r4 * 6.2831853f;
+        }
+    }
+
+    // Slot 2: Steel highway guardrails on outside of sharper bends (ETS2 visual curve cue!),
+    // otherwise rhythmic utility poles every 4 segs or roadside shrubs
+    if (!in_struct) {
+        if (fabsf(s->curvature) > 0.0038f && s->pullout_width < 0.1f) {
+            // Left bend (+curv) -> guardrail on outer right (+); right bend (-curv) -> outer left (-)
+            bool on_right = (s->curvature > 0.0f);
+            if (!(on_right && clear_right) && !(!on_right && clear_left)) {
+                s->props[2].kind    = PROP_GUARDRAIL;
+                float lat = ROAD_HALF_WIDTH + 1.05f;
+                s->props[2].lateral = on_right ? lat : -lat;
+                s->props[2].scale   = 1.0f;
+                s->props[2].yaw     = 0.0f;
+            }
+        } else if ((s->seg_idx % 4u) == 0u && !clear_left) {
+            s->props[2].kind    = PROP_POLE;
+            s->props[2].lateral = -(ROAD_HALF_WIDTH + 2.9f);
+            s->props[2].scale   = 1.0f;
+            s->props[2].yaw     = 0.0f;
+        } else {
+            uint32_t h2 = hash_2d(seed ^ 0x5EEDB05Au, s->seg_idx);
+            if ((h2 & 3u) == 0u) {
+                int bside = (int)((h2 >> 2) & 1u);
+                if (!(bside == 1 && clear_right) && !(bside == 0 && clear_left)) {
+                    s->props[2].kind    = PROP_BUSH;
+                    float dist = ROAD_HALF_WIDTH + 2.1f + hash_f01(hash_u32(h2)) * 3.2f;
+                    s->props[2].lateral = (bside == 0) ? -dist : dist;
+                    s->props[2].scale   = 0.75f + hash_f01(hash_u32(h2 + 5u)) * 0.45f;
+                    s->props[2].yaw     = hash_f01(hash_u32(h2 + 9u)) * 6.2831853f;
+                }
+            }
         }
     }
 }
 
 static void populate_sample_meta(RoadSample *s, uint32_t seed, uint32_t total_segs, BiomeId biome, uint32_t seg_idx) {
-    s->seg_idx        = seg_idx;
-    s->curvature      = road_seg_curvature(seed, total_segs, seg_idx);
-    s->grade          = road_seg_grade(seed, total_segs, seg_idx);
-    s->pitch          = atanf(s->grade);
-    s->pullout_width  = road_seg_pullout_width(seed, total_segs, seg_idx);
-    s->is_gas_station = road_is_gas_station_seg(seed, total_segs, seg_idx);
-    s->is_gas_sign    = road_is_gas_sign_seg(seed, total_segs, seg_idx);
-    s->is_depot_end   = (total_segs > 0u && seg_idx == total_segs);
-    fill_props(s, seed, biome);
+    s->seg_idx         = seg_idx;
+    s->curvature       = road_seg_curvature(seed, total_segs, seg_idx);
+    s->grade           = road_seg_grade(seed, total_segs, seg_idx);
+    s->pitch           = atanf(s->grade);
+    s->pullout_width   = road_seg_pullout_width(seed, total_segs, seg_idx);
+    s->is_gas_station  = road_is_gas_station_seg(seed, total_segs, seg_idx);
+    s->is_gas_sign     = road_is_gas_sign_seg(seed, total_segs, seg_idx);
+    s->is_depot_end    = (total_segs > 0u && seg_idx == total_segs);
+    s->is_overpass     = road_is_overpass_seg(seed, total_segs, seg_idx);
+    s->is_intersection = road_is_intersection_seg(seed, total_segs, seg_idx);
+    s->is_gantry       = road_is_gantry_seg(seed, total_segs, seg_idx);
+    fill_props(s, seed, total_segs, biome);
 }
 
 void road_init(RoadWindow *rw, uint32_t seed, uint32_t total_segs, BiomeId biome) {
@@ -183,6 +360,9 @@ void road_update_window(RoadWindow *rw, uint32_t anchor_seg) {
             cur->is_gas_station = false;
             cur->is_gas_sign = false;
             cur->is_depot_end = false;
+            cur->is_overpass = false;
+            cur->is_intersection = false;
+            cur->is_gantry = false;
         }
 
         cur->yaw = next->yaw - 0.5f * (cur->curvature + next->curvature) * ROAD_SEG_LEN;

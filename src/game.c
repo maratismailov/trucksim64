@@ -16,6 +16,7 @@ static void save_current_state(GameState *g, bool include_active_job) {
     ActiveJobSave job;
     memset(&job, 0, sizeof(job));
     job.camera_mode = (uint8_t)g->camera_mode;
+    job.music_muted = !g->music_enabled;
 
     if (include_active_job && g->has_active_job) {
         job.has_active_job = true;
@@ -104,15 +105,20 @@ void game_init(GameState *g) {
     memset(&g_boot_job, 0, sizeof(g_boot_job));
 
     save_init();
+    g->music_enabled = true;
     if (save_load(&g->profile, &g_boot_job)) {
         g->save_exists_on_boot = true;
         g->has_active_job      = g_boot_job.has_active_job;
         g->camera_mode         = (CameraMode)(g_boot_job.camera_mode & 1u);
+        g->music_enabled       = !g_boot_job.music_muted;
     } else {
         economy_init_profile(&g->profile);
         g->save_exists_on_boot = false;
         g->has_active_job      = false;
     }
+
+    sfx_set_music_enabled(g->music_enabled);
+    sfx_set_music_driving(false);
 
     economy_generate_contracts(&g->profile, g->contracts);
     enter_title_autopilot(g);
@@ -175,11 +181,12 @@ static void update_garage(GameState *g, const InputState *in, float dt) {
         sfx_play_click();
     }
 
+    int item_count = (g->garage_tab == GARAGE_TAB_SYSTEM) ? 4 : 3;
     if (in->nav_up) {
-        g->garage_cursor = (g->garage_cursor + 2) % 3;
+        g->garage_cursor = (g->garage_cursor + item_count - 1) % item_count;
         sfx_play_click();
     } else if (in->nav_down) {
-        g->garage_cursor = (g->garage_cursor + 1) % 3;
+        g->garage_cursor = (g->garage_cursor + 1) % item_count;
         sfx_play_click();
     }
 
@@ -210,16 +217,22 @@ static void update_garage(GameState *g, const InputState *in, float dt) {
             }
         } else {
             if (g->garage_cursor == 0) {
+                g->music_enabled = !g->music_enabled;
+                sfx_set_music_enabled(g->music_enabled);
+                save_current_state(g, false);
+                sfx_play_click();
+                game_show_toast(g, g->music_enabled ? "MUSIC: ON" : "MUSIC: OFF", 1.8f);
+            } else if (g->garage_cursor == 1) {
                 save_current_state(g, false);
                 sfx_play_click();
                 game_show_toast(g, save_is_available() ? "SAVED TO EEPROM" : "NO EEPROM DETECTED", 2.2f);
-            } else if (g->garage_cursor == 1) {
+            } else if (g->garage_cursor == 2) {
                 g->profile.pool_seed = hash_u32(g->profile.pool_seed + 0x1234567u);
                 economy_generate_contracts(&g->profile, g->contracts);
                 save_current_state(g, false);
                 sfx_play_click();
                 game_show_toast(g, "CONTRACTS REFRESHED", 1.8f);
-            } else if (g->garage_cursor == 2) {
+            } else if (g->garage_cursor == 3) {
                 save_erase();
                 economy_init_profile(&g->profile);
                 economy_generate_contracts(&g->profile, g->contracts);
@@ -323,10 +336,10 @@ static void update_pause(GameState *g, const InputState *in) {
         return;
     }
     if (in->nav_up) {
-        g->pause_cursor = (g->pause_cursor + 3) % 4;
+        g->pause_cursor = (g->pause_cursor + 4) % 5;
         sfx_play_click();
     } else if (in->nav_down) {
-        g->pause_cursor = (g->pause_cursor + 1) % 4;
+        g->pause_cursor = (g->pause_cursor + 1) % 5;
         sfx_play_click();
     }
     if (in->confirm) {
@@ -334,16 +347,21 @@ static void update_pause(GameState *g, const InputState *in) {
         if (g->pause_cursor == 0) {
             g->screen = SCREEN_DRIVING;
         } else if (g->pause_cursor == 1) {
+            g->music_enabled = !g->music_enabled;
+            sfx_set_music_enabled(g->music_enabled);
+            save_current_state(g, true);
+            game_show_toast(g, g->music_enabled ? "MUSIC: ON" : "MUSIC: OFF", 1.8f);
+        } else if (g->pause_cursor == 2) {
             save_current_state(g, true);
             g->screen = SCREEN_DRIVING;
             game_show_toast(g, save_is_available() ? "CHECKPOINT SAVED" : "NO EEPROM", 2.2f);
-        } else if (g->pause_cursor == 2) {
+        } else if (g->pause_cursor == 3) {
             truck_roadside_refuel(&g->truck);
             g->profile.money -= ROADSIDE_ASSIST_COST;
             save_current_state(g, true);
             g->screen = SCREEN_DRIVING;
             game_show_toast(g, "ROADSIDE FUEL +25%", 2.2f);
-        } else if (g->pause_cursor == 3) {
+        } else if (g->pause_cursor == 4) {
             g->has_active_job = false;
             save_current_state(g, false);
             enter_garage(g);
@@ -371,4 +389,6 @@ void game_update(GameState *g, const InputState *in, float dt) {
         case SCREEN_PAUSE:   update_pause(g, in);       break;
         case SCREEN_SUMMARY: update_summary(g, in);     break;
     }
+
+    sfx_set_music_driving(g->screen == SCREEN_DRIVING);
 }

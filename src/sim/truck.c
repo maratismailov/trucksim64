@@ -49,19 +49,19 @@ int truck_update(
     float eng_force   = economy_engine_force(profile);
     float grade       = road_seg_grade(rw->seed, rw->total_segs, t->seg_idx);
     float pullout     = road_seg_pullout_width(rw->seed, rw->total_segs, t->seg_idx);
+    float road_curv   = road_seg_curvature(rw->seed, rw->total_segs, t->seg_idx);
 
     float throttle = in->throttle;
     float brake    = in->brake;
     float steer_in = in->steer;
 
-    // Autopilot mode for live title screen background
+    // Autopilot mode for live title screen background (PD lane-keeper + curve feedforward)
     if (autopilot) {
         float target_spd = 18.0f;
         throttle = (t->speed < target_spd) ? 0.65f : 0.15f;
         brake = 0.0f;
-        // Gently hold center of right lane (+2.3m)
-        float err = 2.3f - t->lateral;
-        steer_in = clampf(err * 0.22f, -0.35f, 0.35f);
+        float target_yaw = clampf((t->lateral - 2.3f) * 0.09f, -0.24f, 0.24f);
+        steer_in = clampf((t->cab_yaw_rel - target_yaw) * 2.4f - road_curv / 0.028f, -0.85f, 0.85f);
         t->fuel = t->fuel_max;
     }
 
@@ -107,8 +107,9 @@ int truck_update(
     float left_asphalt  = -ROAD_HALF_WIDTH;
     t->on_shoulder = (t->lateral < left_asphalt + 0.5f) || (t->lateral > right_asphalt - 0.5f);
 
-    // Check if inside gas station refueling zone
-    t->in_gas_zone = (!autopilot) && (pullout >= ROAD_PULLOUT_EXTRA * 0.6f) && (t->lateral > ROAD_HALF_WIDTH + 0.8f);
+    // Check if inside gas station refueling zone (only at actual gas stations, not interchange exits)
+    bool at_gas = road_is_gas_zone_seg(rw->seed, rw->total_segs, t->seg_idx);
+    t->in_gas_zone = (!autopilot) && at_gas && (pullout >= ROAD_PULLOUT_EXTRA * 0.6f) && (t->lateral > ROAD_HALF_WIDTH + 0.8f);
 
     // Mass & hill resistance
     float total_mass = 9.0f + t->cargo_tons * 0.48f; // Effective mass scaling
@@ -157,47 +158,61 @@ int truck_update(
     if (t->speed > max_speed * 1.08f) t->speed = max_speed * 1.08f;
     if (t->speed < -4.5f) t->speed = -4.5f;
 
-    // Smooth steering
+    // Balanced steering wheel response
     float steer_target = clampf(steer_in, -1.0f, 1.0f);
-    t->steer_angle += (steer_target - t->steer_angle) * clampf(8.5f * dt, 0.0f, 1.0f);
+    t->steer_angle += (steer_target - t->steer_angle) * clampf(10.5f * dt, 0.0f, 1.0f);
 
-    // Lateral velocity scales smoothly with speed (gentle at highway speed, responsive at low speed)
+    // Balanced natural heading physics (middle ground between rail-assist and raw drift):
+    // - Road curvature still pulls the truck toward the outside of bends (~62% drift) so you must steer,
+    // - Gentle caster self-centering straightens the cab when you release the stick, preventing weaving.
+    float ds      = t->speed * dt;
     float abs_spd = fabsf(t->speed);
-    float lat_rate = (abs_spd > 0.1f) ? clampf(abs_spd * 0.48f, 0.5f, 5.4f) : 0.0f;
-    float dir_sign = (t->speed >= 0.0f) ? 1.0f : -1.0f;
-    float dlat = t->steer_angle * lat_rate * dir_sign * dt;
-    t->lateral += dlat;
+
+    float spd_t = clampf(abs_spd / 24.0f, 0.0f, 1.0f);
+    float max_steer_curv = 0.042f + (0.021f - 0.042f) * spd_t;
+
+    t->cab_yaw_rel += (-t->steer_angle * max_steer_curv - road_curv * 0.62f) * ds;
+
+    // Gentle caster self-alignment when steering is near center (relaxed straight-line cruising)
+    if (abs_spd > 0.5f) {
+        float align_rate = (2.6f - 1.5f * fabsf(t->steer_angle)) * dt;
+        t->cab_yaw_rel -= t->cab_yaw_rel * clampf(align_rate, 0.0f, 0.32f);
+    }
+
+    // Clamp heading so the rig stays composed and controllable
+    t->cab_yaw_rel = clampf(t->cab_yaw_rel, -0.44f, 0.44f);
+
+    // Project motion along & across the road spline
+    float d_long =  ds * cosf(t->cab_yaw_rel);
+    float d_lat  = -ds * sinf(t->cab_yaw_rel);
+    t->lateral  += d_lat;
 
     // Soft guardrail boundary (accounts for pullout on right)
     float max_right = ROAD_MAX_LATERAL + pullout;
     float min_left  = -ROAD_MAX_LATERAL;
     if (t->lateral > max_right) {
         t->lateral = max_right;
+        if (t->cab_yaw_rel < 0.0f) t->cab_yaw_rel *= 0.45f;
         if (t->steer_angle > 0.0f) t->steer_angle *= 0.5f;
         t->speed *= 0.96f;
     } else if (t->lateral < min_left) {
         t->lateral = min_left;
+        if (t->cab_yaw_rel > 0.0f) t->cab_yaw_rel *= 0.45f;
         if (t->steer_angle < 0.0f) t->steer_angle *= 0.5f;
         t->speed *= 0.96f;
     }
 
-    // Visual cab heading relative to road tangent
-    float desired_cab_yaw = -t->steer_angle * clampf(abs_spd * 0.025f, 0.0f, 0.22f) * dir_sign;
-    t->cab_yaw_rel += (desired_cab_yaw - t->cab_yaw_rel) * clampf(7.0f * dt, 0.0f, 1.0f);
-
-    // 1-axis semi-trailer hitch kinematics (smooth follow around curves and lane changes)
-    float road_curv = road_seg_curvature(rw->seed, rw->total_segs, t->seg_idx);
+    // 1-axis semi-trailer hitch kinematics (follows tractor turns and road curves smoothly)
     float trailer_len = 8.6f;
-    float desired_hitch = t->cab_yaw_rel * 0.85f + road_curv * trailer_len * 0.75f;
-    float hitch_rate = clampf((abs_spd / trailer_len) * 1.8f + 0.5f, 0.4f, 5.0f);
+    float desired_hitch = (t->cab_yaw_rel * 0.45f) - (t->steer_angle * 0.28f) + road_curv * trailer_len * 0.85f;
+    float hitch_rate = clampf((abs_spd / trailer_len) * 1.9f + 0.5f, 0.4f, 5.2f);
     t->hitch_angle += (desired_hitch - t->hitch_angle) * clampf(hitch_rate * dt, 0.0f, 1.0f);
     t->hitch_angle = clampf(t->hitch_angle, -0.72f, 0.72f);
 
     // Advance along spline segments
-    float ds = t->speed * dt;
-    if (ds > 0.0f) t->dist_m += ds;
+    if (d_long > 0.0f) t->dist_m += d_long;
 
-    t->seg_t += ds / ROAD_SEG_LEN;
+    t->seg_t += d_long / ROAD_SEG_LEN;
     while (t->seg_t >= 1.0f) {
         t->seg_t -= 1.0f;
         t->seg_idx++;

@@ -33,6 +33,7 @@ typedef enum {
 typedef struct {
     GameScreen      screen;
     CameraMode      camera_mode;
+    bool            music_enabled;
 
     PlayerProfile   profile;
     Contract        contracts[CONTRACT_POOL_SIZE];

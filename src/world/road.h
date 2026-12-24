@@ -17,10 +17,18 @@
 #define ROAD_WINDOW_COUNT     (ROAD_WINDOW_BACK + ROAD_WINDOW_AHEAD + 1)
 
 typedef enum {
-    PROP_NONE = 0,
-    PROP_PINE = 1,
-    PROP_ROCK = 2,
+    PROP_NONE      = 0,
+    PROP_PINE      = 1,
+    PROP_ROCK      = 2,
+    PROP_BIRCH     = 3,
+    PROP_BUSH      = 4,
+    PROP_CABIN     = 5,
+    PROP_POLE      = 6,
+    PROP_BARN      = 7,
+    PROP_GUARDRAIL = 8,
 } PropKind;
+
+#define ROAD_MAX_PROPS_PER_SEG 3
 
 typedef struct {
     PropKind kind;
@@ -37,10 +45,13 @@ typedef struct {
     float    curvature;      // d(yaw)/ds (rad/m)
     float    grade;          // dy/ds
     float    pullout_width;  // Extra asphalt width on right side [0..ROAD_PULLOUT_EXTRA]
-    bool     is_gas_station; // Center segment of gas station canopy
-    bool     is_gas_sign;    // 500m warning sign before gas station
-    bool     is_depot_end;   // Delivery depot arch at end of job
-    RoadProp props[2];       // Up to 2 deterministic roadside props per segment
+    bool     is_gas_station;  // Center segment of gas station canopy
+    bool     is_gas_sign;     // 500m warning sign before gas station
+    bool     is_depot_end;    // Delivery depot arch at end of job
+    bool     is_overpass;     // ETS2-style multi-level highway overpass / interchange
+    bool     is_intersection; // Crossroad intersection with traffic lights
+    bool     is_gantry;       // Overhead European highway direction gantry
+    RoadProp props[ROAD_MAX_PROPS_PER_SEG]; // Deterministic roadside props per segment
 } RoadSample;
 
 typedef struct {
@@ -61,7 +72,11 @@ void road_update_window(RoadWindow *rw, uint32_t anchor_seg);
 float road_seg_curvature(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
 float road_seg_grade(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
 bool  road_is_gas_station_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
+bool  road_is_gas_zone_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
 bool  road_is_gas_sign_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
+bool  road_is_overpass_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
+bool  road_is_intersection_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
+bool  road_is_gantry_seg(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
 float road_seg_pullout_width(uint32_t seed, uint32_t total_segs, uint32_t seg_idx);
 
 // Returns distance in meters to the next gas station ahead, or -1.0f if none before finish
