@@ -1,0 +1,19 @@
+# Build outputs
+build/
+filesystem/
+assets/
+*.z64
+*.elf
+*.dfs
+*.o
+*.d
+*.map
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS
+.DS_Store
+.vscode/
+*.swp
