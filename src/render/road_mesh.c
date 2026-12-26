@@ -5,12 +5,35 @@
 #include <math.h>
 #include <stdint.h>
 
-#define STRIP_VERTS     (ROAD_WINDOW_COUNT * 2) /* 46 vertices per strip */
-#define TERRAIN_OUTER_W 30.0f
-#define TERRAIN_DROP_Y  -1.35f
+/* 2 sub-steps per segment -> 45 rings (every 10m) for silk-smooth 90/270-deg turns */
+#define MAIN_RINGS           ((ROAD_WINDOW_COUNT - 1) * 2 + 1) /* 45 rings */
+#define MAIN_STRIP_VERTS     (MAIN_RINGS * 2)                  /* 90 verts */
+#define TERRAIN_OUTER_EXTRA  26.0f
+#define TERRAIN_DROP_Y       -1.35f
 
-/* Double-buffered road & shoulder vertex strips: 0=asphalt, 1=left skirt, 2=right skirt */
-static Vtx g_strip_verts[FB_COUNT][3][STRIP_VERTS] __attribute__((aligned(16)));
+#define MAX_BRIDGE_WALLS     16
+#define BRIDGE_WALL_MAX_PTS  16 /* 32 verts max -> 1 RSP batch */
+
+/* Double-buffered main road & shoulder vertex strips: 0=asphalt, 1=left skirt, 2=right skirt */
+static Vtx g_strip_verts[FB_COUNT][3][MAIN_STRIP_VERTS] __attribute__((aligned(16)));
+
+/* Double-buffered secondary road strips (interchange ramps, loops, crossing highways, crossroads) */
+static Vtx g_extra_verts[FB_COUNT][ROAD_MAX_EXTRA_STRIPS][ROAD_EXTRA_MAX_PTS * 2] __attribute__((aligned(16)));
+
+/* Double-buffered concrete bridge parapet / viaduct side walls */
+static Vtx g_bridge_verts[FB_COUNT][MAX_BRIDGE_WALLS][BRIDGE_WALL_MAX_PTS * 2] __attribute__((aligned(16)));
+
+typedef struct {
+    float        cx, cy, cz;
+    float        yaw;
+    float        half_w;
+    float        pullout;
+    float        elev;
+    RoadLaneKind lane_kind;
+    bool         is_bridge;
+    bool         no_skirt_l;
+    bool         no_skirt_r;
+} SubRing;
 
 void road_mesh_init(void) {
     /* Textures are static 32x32 RGBA5551 arrays from gen_assets.c */
@@ -23,6 +46,16 @@ static inline s16 to_s16(float meters) {
     return (s16)v;
 }
 
+static const u16 *lane_kind_tex(RoadLaneKind lk) {
+    switch (lk) {
+        case ROAD_LANES_4:    return tex_road_4lane;
+        case ROAD_LANES_6:    return tex_road_6lane;
+        case ROAD_LANES_RAMP: return tex_road_ramp;
+        case ROAD_LANES_2:
+        default:              return tex_road_asphalt;
+    }
+}
+
 static void eval_road_vertex_rgba(
     float wx, float wz,
     const TruckState *truck,
@@ -31,7 +64,6 @@ static void eval_road_vertex_rgba(
     float tint_r, float tint_g, float tint_b,
     u8 out_cn[4]
 ) {
-    /* Base lighting = ambient + upward-facing diffuse sun component */
     float sun_up = atmos->sun_dir[1];
     if (sun_up < 0.0f) sun_up = 0.0f;
 
@@ -101,9 +133,9 @@ static inline void set_vtx(Vtx *v, float x, float y, float z, s16 s, s16 t, cons
     v->v.cn[3] = cn[3];
 }
 
-static void draw_strip(Gfx **gp, const Vtx *verts, const u16 *tex) {
+static void bind_tex(Gfx **gp, const u16 **cur_tex, const u16 *tex) {
+    if (*cur_tex == tex) return;
     Gfx *glistp = *gp;
-
     gDPPipeSync(glistp++);
     gDPLoadTextureBlock(
         glistp++, phys_addr(tex),
@@ -111,29 +143,80 @@ static void draw_strip(Gfx **gp, const Vtx *verts, const u16 *tex) {
         G_TX_WRAP | G_TX_NOMIRROR, G_TX_WRAP | G_TX_NOMIRROR,
         5, 5, G_TX_NOLOD, G_TX_NOLOD
     );
+    *cur_tex = tex;
+    *gp = glistp;
+}
 
-    /* F3DEX2 RSP vertex buffer holds 32 vertices -> render 23 rings in 2 overlapping chunks:
-     * Chunk 0: rings 0..15 (32 verts, 15 quads)
-     * Chunk 1: rings 15..22 (16 verts, 7 quads) */
-    int ring_start = 0;
-    while (ring_start < ROAD_WINDOW_COUNT - 1) {
-        int rings_left = ROAD_WINDOW_COUNT - ring_start;
-        int chunk_rings = (rings_left > 16) ? 16 : rings_left;
-        int vert_count  = chunk_rings * 2;
+/* Draws a contiguous range of quads [q_start .. q_end) from a 2-vert-per-ring strip */
+static void draw_strip_range(Gfx **gp, const Vtx *verts, int q_start, int q_end) {
+    Gfx *glistp = *gp;
+    int ring_cur = q_start;
+    while (ring_cur < q_end) {
+        int quads_left  = q_end - ring_cur;
+        int chunk_quads = (quads_left > 15) ? 15 : quads_left;
+        int vert_count  = (chunk_quads + 1) * 2;
 
-        gSPVertex(glistp++, phys_addr(&verts[ring_start * 2]), vert_count, 0);
-        for (int i = 0; i < chunk_rings - 1; i++) {
+        gSPVertex(glistp++, phys_addr(&verts[ring_cur * 2]), vert_count, 0);
+        for (int i = 0; i < chunk_quads; i++) {
             int l0 = i * 2;
             int r0 = l0 + 1;
             int l1 = l0 + 2;
             int r1 = l0 + 3;
-            /* CCW upward-facing (+Y normal) winding */
             gSP2Triangles(glistp++, l0, r1, l1, 0, l0, r0, r1, 0);
         }
+        ring_cur += chunk_quads;
+    }
+    *gp = glistp;
+}
 
-        ring_start += (chunk_rings - 1);
+/* Draws a skirt strip skipping any masked quads (intersections, bridges, ramp merges) */
+static void draw_masked_skirt(Gfx **gp, const Vtx *verts, const bool *skip_quad, int total_quads) {
+    int q = 0;
+    while (q < total_quads) {
+        while (q < total_quads && skip_quad[q]) q++;
+        int start = q;
+        while (q < total_quads && !skip_quad[q]) q++;
+        if (q > start) {
+            draw_strip_range(gp, verts, start, q);
+        }
+    }
+}
+
+/* Builds a vertical concrete bridge parapet + deck side girder strip along one edge */
+static void build_and_draw_bridge_wall(
+    Gfx **gp,
+    int frame_idx,
+    int *wall_cursor,
+    const float *xs, const float *ys, const float *zs,
+    int count,
+    const TruckState *truck,
+    const AtmosphereState *atmos,
+    const float cam_pos[3]
+) {
+    if (*wall_cursor >= MAX_BRIDGE_WALLS || count < 2) return;
+    if (count > BRIDGE_WALL_MAX_PTS) count = BRIDGE_WALL_MAX_PTS;
+
+    Vtx *wv = g_bridge_verts[frame_idx][(*wall_cursor)++];
+    for (int i = 0; i < count; i++) {
+        u8 col_top[4], col_bot[4];
+        eval_road_vertex_rgba(xs[i], zs[i], truck, atmos, cam_pos, 1.02f, 1.02f, 1.04f, col_top);
+        eval_road_vertex_rgba(xs[i], zs[i], truck, atmos, cam_pos, 0.72f, 0.74f, 0.78f, col_bot);
+
+        s16 u_coord = (s16)(i * 1024);
+        /* Top of concrete parapet (+1.05m above deck) down to girder bottom (-1.20m below deck) */
+        set_vtx(&wv[i * 2 + 0], xs[i], ys[i] + 1.05f, zs[i], u_coord, 0,       col_top);
+        set_vtx(&wv[i * 2 + 1], xs[i], ys[i] - 1.20f, zs[i], u_coord, 32 * 32, col_bot);
     }
 
+    Gfx *glistp = *gp;
+    gSPVertex(glistp++, phys_addr(wv), count * 2, 0);
+    for (int i = 0; i < count - 1; i++) {
+        int t0 = i * 2;
+        int b0 = t0 + 1;
+        int t1 = t0 + 2;
+        int b1 = t0 + 3;
+        gSP2Triangles(glistp++, t0, b1, t1, 0, t0, b0, b1, 0);
+    }
     *gp = glistp;
 }
 
@@ -149,59 +232,117 @@ void road_mesh_draw(
     Vtx *v_left  = g_strip_verts[frame_idx][1];
     Vtx *v_right = g_strip_verts[frame_idx][2];
 
+    SubRing rings[MAIN_RINGS];
+    bool skip_left[MAIN_RINGS];
+    bool skip_right[MAIN_RINGS];
+
+    /* 1. Build 45 subdivided rings along main route (every 10m with Hermite curve smoothing) */
     for (int i = 0; i < ROAD_WINDOW_COUNT; i++) {
         const RoadSample *s = &rw->samples[i];
-        float rx = -cosf(s->yaw);
-        float rz =  sinf(s->yaw);
+        int r_idx = i * 2;
+        rings[r_idx].cx         = s->pos[0];
+        rings[r_idx].cy         = s->pos[1];
+        rings[r_idx].cz         = s->pos[2];
+        rings[r_idx].yaw        = s->yaw;
+        rings[r_idx].half_w     = s->half_width;
+        rings[r_idx].pullout    = s->pullout_width;
+        rings[r_idx].elev       = s->elev;
+        rings[r_idx].lane_kind  = s->lane_kind;
+        rings[r_idx].is_bridge  = s->is_bridge;
+        rings[r_idx].no_skirt_l = s->no_skirt_left;
+        rings[r_idx].no_skirt_r = s->no_skirt_right;
 
-        float cx = s->pos[0];
-        float cy = s->pos[1];
-        float cz = s->pos[2];
+        if (i < ROAD_WINDOW_COUNT - 1) {
+            const RoadSample *s1 = &rw->samples[i + 1];
+            SubRing *mid = &rings[r_idx + 1];
 
-        float left_edge  = -ROAD_HALF_WIDTH;
-        float right_edge =  ROAD_HALF_WIDTH + s->pullout_width;
-        float left_far   = -TERRAIN_OUTER_W;
-        float right_far  =  TERRAIN_OUTER_W + s->pullout_width;
+            float dyaw = s1->yaw - s->yaw;
+            float mx = 0.5f * (s->pos[0] + s1->pos[0]);
+            float my = 0.5f * (s->pos[1] + s1->pos[1]);
+            float mz = 0.5f * (s->pos[2] + s1->pos[2]);
 
-        /* Continuous S10.5 V coordinate centered around 0 ([-22528..+22528], zero s16 overflow).
-         * 1 segment = 20m = 2 exact 32px texture repeats (2048 units), so texture phase is seamless across origin shifts. */
-        s16 v_coord = (s16)((int32_t)(i - (ROAD_WINDOW_COUNT / 2)) * 2048);
+            if (fabsf(dyaw) > 0.08f) {
+                /* Hermite midpoint at t = 0.5: h00=h01=0.5, h10=0.125, h11=-0.125 */
+                float m0x = sinf(s->yaw)  * ROAD_SEG_LEN;
+                float m0z = cosf(s->yaw)  * ROAD_SEG_LEN;
+                float m1x = sinf(s1->yaw) * ROAD_SEG_LEN;
+                float m1z = cosf(s1->yaw) * ROAD_SEG_LEN;
+                mx = 0.5f * (s->pos[0] + s1->pos[0]) + 0.125f * (m0x - m1x);
+                mz = 0.5f * (s->pos[2] + s1->pos[2]) + 0.125f * (m0z - m1z);
+            }
 
-        /* Asphalt edges */
-        float alx = cx + rx * left_edge;
-        float alz = cz + rz * left_edge;
-        float arx = cx + rx * right_edge;
-        float arz = cz + rz * right_edge;
+            mid->cx         = mx;
+            mid->cy         = my;
+            mid->cz         = mz;
+            mid->yaw        = 0.5f * (s->yaw + s1->yaw);
+            mid->half_w     = 0.5f * (s->half_width + s1->half_width);
+            mid->pullout    = 0.5f * (s->pullout_width + s1->pullout_width);
+            mid->elev       = 0.5f * (s->elev + s1->elev);
+            mid->lane_kind  = s->lane_kind;
+            mid->is_bridge  = s->is_bridge && s1->is_bridge;
+            mid->no_skirt_l = s->no_skirt_left  || s1->no_skirt_left;
+            mid->no_skirt_r = s->no_skirt_right || s1->no_skirt_right;
+        }
+    }
+
+    /* 2. Populate main asphalt & skirt vertices */
+    for (int i = 0; i < MAIN_RINGS; i++) {
+        const SubRing *r = &rings[i];
+        float rx = -cosf(r->yaw);
+        float rz =  sinf(r->yaw);
+
+        float left_edge  = -r->half_w;
+        float right_edge =  r->half_w + r->pullout;
+        float left_far   = -(r->half_w + TERRAIN_OUTER_EXTRA);
+        float right_far  =  (r->half_w + TERRAIN_OUTER_EXTRA + r->pullout);
+
+        /* Continuous S10.5 V coordinate: 10m sub-step = 1024 units (1 full 32px repeat) */
+        s16 v_coord = (s16)((int32_t)(i - (MAIN_RINGS / 2)) * 1024);
+
+        float alx = r->cx + rx * left_edge;
+        float alz = r->cz + rz * left_edge;
+        float arx = r->cx + rx * right_edge;
+        float arz = r->cz + rz * right_edge;
 
         u8 col_al[4], col_ar[4];
         eval_road_vertex_rgba(alx, alz, truck, atmos, cam_pos, 1.0f, 1.0f, 1.0f, col_al);
         eval_road_vertex_rgba(arx, arz, truck, atmos, cam_pos, 1.0f, 1.0f, 1.0f, col_ar);
 
-        set_vtx(&v_road[i * 2 + 0], alx, cy, alz, 0,       v_coord, col_al);
-        set_vtx(&v_road[i * 2 + 1], arx, cy, arz, 32 * 32, v_coord, col_ar);
+        set_vtx(&v_road[i * 2 + 0], alx, r->cy, alz, 0,       v_coord, col_al);
+        set_vtx(&v_road[i * 2 + 1], arx, r->cy, arz, 32 * 32, v_coord, col_ar);
 
-        /* Left terrain skirt */
-        float flx = cx + rx * left_far;
-        float flz = cz + rz * left_far;
+        /* Earth embankment outer drop anchors down to local ground plane (cy - elev + TERRAIN_DROP_Y) */
+        float outer_y = r->cy - r->elev + TERRAIN_DROP_Y;
+
+        float flx = r->cx + rx * left_far;
+        float flz = r->cz + rz * left_far;
         u8 col_fl[4], col_sl[4];
         eval_road_vertex_rgba(flx, flz, truck, atmos, cam_pos, 0.78f, 0.84f, 0.80f, col_fl);
         eval_road_vertex_rgba(alx, alz, truck, atmos, cam_pos, 0.94f, 0.96f, 0.94f, col_sl);
 
-        set_vtx(&v_left[i * 2 + 0], flx, cy + TERRAIN_DROP_Y, flz, 32 * 32, v_coord, col_fl);
-        set_vtx(&v_left[i * 2 + 1], alx, cy - 0.04f,          alz, 0,       v_coord, col_sl);
+        set_vtx(&v_left[i * 2 + 0], flx, outer_y,       flz, 32 * 32, v_coord, col_fl);
+        set_vtx(&v_left[i * 2 + 1], alx, r->cy - 0.08f, alz, 0,       v_coord, col_sl);
 
-        /* Right terrain skirt */
-        float frx = cx + rx * right_far;
-        float frz = cz + rz * right_far;
+        float frx = r->cx + rx * right_far;
+        float frz = r->cz + rz * right_far;
         u8 col_sr[4], col_fr[4];
         eval_road_vertex_rgba(arx, arz, truck, atmos, cam_pos, 0.94f, 0.96f, 0.94f, col_sr);
         eval_road_vertex_rgba(frx, frz, truck, atmos, cam_pos, 0.78f, 0.84f, 0.80f, col_fr);
 
-        set_vtx(&v_right[i * 2 + 0], arx, cy - 0.04f,          arz, 0,       v_coord, col_sr);
-        set_vtx(&v_right[i * 2 + 1], frx, cy + TERRAIN_DROP_Y, frz, 32 * 32, v_coord, col_fr);
+        set_vtx(&v_right[i * 2 + 0], arx, r->cy - 0.08f, arz, 0,       v_coord, col_sr);
+        set_vtx(&v_right[i * 2 + 1], frx, outer_y,       frz, 32 * 32, v_coord, col_fr);
+
+        if (i < MAIN_RINGS - 1) {
+            const SubRing *rn = &rings[i + 1];
+            bool any_bridge = r->is_bridge || rn->is_bridge;
+            skip_left[i]  = any_bridge || r->no_skirt_l || rn->no_skirt_l;
+            skip_right[i] = any_bridge || r->no_skirt_r || rn->no_skirt_r;
+        }
     }
 
+    /* 3. Set up F3DEX2 2-cycle hardware fog + textured shading state */
     Gfx *glistp = *gp;
+    const u16 *cur_tex = NULL;
 
     float n = CAM_NEAR_M;
     float f = CAM_FAR_M;
@@ -214,7 +355,6 @@ void road_mesh_draw(
     if (fog_max <= fog_min) fog_max = fog_min + 1;
     if (fog_max > 1000) fog_max = 1000;
 
-    /* 2-cycle mode: Cycle 1 = TEX * SHADE, Cycle 2 = PASS2, Blender = Hardware Fog + Z-buf */
     gDPPipeSync(glistp++);
     gDPSetCycleType(glistp++, G_CYC_2CYCLE);
     gDPSetFogColor(glistp++, atmos->fog_color.r, atmos->fog_color.g, atmos->fog_color.b, 255);
@@ -228,9 +368,131 @@ void road_mesh_draw(
     gSPClearGeometryMode(glistp++, G_LIGHTING | G_CULL_FRONT);
     gSPSetGeometryMode(glistp++, G_ZBUFFER | G_SHADE | G_SHADING_SMOOTH | G_CULL_BACK | G_FOG);
 
-    draw_strip(&glistp, v_road,  tex_road_asphalt);
-    draw_strip(&glistp, v_left,  tex_road_shoulder);
-    draw_strip(&glistp, v_right, tex_road_shoulder);
+    /* 4. Draw main road asphalt grouped by contiguous lane texture (2L / 4L / 6L / RAMP) */
+    int q = 0;
+    int total_quads = MAIN_RINGS - 1;
+    while (q < total_quads) {
+        RoadLaneKind lk = rings[q].lane_kind;
+        int start = q;
+        while (q < total_quads && rings[q].lane_kind == lk) q++;
+        bind_tex(&glistp, &cur_tex, lane_kind_tex(lk));
+        draw_strip_range(&glistp, v_road, start, q);
+    }
+
+    /* 5. Draw terrain skirts (suppressed on bridges & intersection/merge cutouts) */
+    bind_tex(&glistp, &cur_tex, tex_road_shoulder);
+    draw_masked_skirt(&glistp, v_left,  skip_left,  total_quads);
+    draw_masked_skirt(&glistp, v_right, skip_right, total_quads);
+
+    /* 6. Draw secondary 3D strips for intersections, Y-interchanges, Trumpet & Cloverleaf! */
+    for (int s_idx = 0; s_idx < rw->extra_strip_count; s_idx++) {
+        const RoadExtraStrip *st = &rw->extra_strips[s_idx];
+        if (st->count < 2 || st->count > ROAD_EXTRA_MAX_PTS) continue;
+
+        Vtx *ev = g_extra_verts[frame_idx][s_idx];
+        float dist_accum = 0.0f;
+
+        for (int p = 0; p < st->count; p++) {
+            const RoadExtraPt *pt = &st->pts[p];
+            if (p > 0) {
+                float dx = pt->pos[0] - st->pts[p - 1].pos[0];
+                float dz = pt->pos[2] - st->pts[p - 1].pos[2];
+                dist_accum += sqrtf(dx * dx + dz * dz);
+            }
+            float rx = -cosf(pt->yaw);
+            float rz =  sinf(pt->yaw);
+
+            float lx = pt->pos[0] - rx * pt->half_width;
+            float lz = pt->pos[2] - rz * pt->half_width;
+            float rrx = pt->pos[0] + rx * pt->half_width;
+            float rrz = pt->pos[2] + rz * pt->half_width;
+
+            u8 col_l[4], col_r[4];
+            eval_road_vertex_rgba(lx,  lz,  truck, atmos, cam_pos, 0.96f, 0.96f, 0.98f, col_l);
+            eval_road_vertex_rgba(rrx, rrz, truck, atmos, cam_pos, 0.96f, 0.96f, 0.98f, col_r);
+
+            s16 vc = (s16)((int32_t)(dist_accum * 102.4f) & 0x3FFF);
+            set_vtx(&ev[p * 2 + 0], lx,  pt->pos[1], lz,  0,       vc, col_l);
+            set_vtx(&ev[p * 2 + 1], rrx, pt->pos[1], rrz, 32 * 32, vc, col_r);
+        }
+
+        bind_tex(&glistp, &cur_tex, lane_kind_tex(st->lane_kind));
+        gSPVertex(glistp++, phys_addr(ev), st->count * 2, 0);
+        for (int p = 0; p < st->count - 1; p++) {
+            int l0 = p * 2;
+            int r0 = l0 + 1;
+            int l1 = l0 + 2;
+            int r1 = l0 + 3;
+            gSP2Triangles(glistp++, l0, r1, l1, 0, l0, r0, r1, 0);
+        }
+    }
+
+    /* 7. Draw concrete bridge parapet & viaduct side girders (double-sided for driver & viewer) */
+    int wall_cursor = 0;
+    bind_tex(&glistp, &cur_tex, tex_road_bridge);
+    gSPClearGeometryMode(glistp++, G_CULL_BACK);
+
+    /* 7a. Main road elevated bridge sections */
+    int bq = 0;
+    while (bq < total_quads) {
+        while (bq < total_quads && !rings[bq].is_bridge) bq++;
+        int b_start = bq;
+        while (bq < total_quads && rings[bq].is_bridge) bq++;
+        int b_end = bq + 1;
+        if (b_end > MAIN_RINGS) b_end = MAIN_RINGS;
+
+        if (b_end - b_start >= 2) {
+            int cur = b_start;
+            while (cur < b_end - 1) {
+                int cnt = b_end - cur;
+                if (cnt > BRIDGE_WALL_MAX_PTS) cnt = BRIDGE_WALL_MAX_PTS;
+                float lx[BRIDGE_WALL_MAX_PTS], ly[BRIDGE_WALL_MAX_PTS], lz[BRIDGE_WALL_MAX_PTS];
+                float rx_arr[BRIDGE_WALL_MAX_PTS], ry_arr[BRIDGE_WALL_MAX_PTS], rz_arr[BRIDGE_WALL_MAX_PTS];
+                for (int k = 0; k < cnt; k++) {
+                    const SubRing *r = &rings[cur + k];
+                    float rvx = -cosf(r->yaw);
+                    float rvz =  sinf(r->yaw);
+                    float edge = r->half_w + 0.25f;
+                    lx[k]     = r->cx - rvx * edge;
+                    ly[k]     = r->cy;
+                    lz[k]     = r->cz - rvz * edge;
+                    rx_arr[k] = r->cx + rvx * edge;
+                    ry_arr[k] = r->cy;
+                    rz_arr[k] = r->cz + rvz * edge;
+                }
+                build_and_draw_bridge_wall(&glistp, frame_idx, &wall_cursor, lx, ly, lz, cnt, truck, atmos, cam_pos);
+                build_and_draw_bridge_wall(&glistp, frame_idx, &wall_cursor, rx_arr, ry_arr, rz_arr, cnt, truck, atmos, cam_pos);
+                cur += (cnt - 1);
+            }
+        }
+    }
+
+    /* 7b. Secondary elevated bridge strips (crossing overpasses & flyovers) */
+    for (int s_idx = 0; s_idx < rw->extra_strip_count; s_idx++) {
+        const RoadExtraStrip *st = &rw->extra_strips[s_idx];
+        if (!st->is_bridge || st->count < 2) continue;
+        int cnt = st->count;
+        if (cnt > BRIDGE_WALL_MAX_PTS) cnt = BRIDGE_WALL_MAX_PTS;
+
+        float lx[BRIDGE_WALL_MAX_PTS], ly[BRIDGE_WALL_MAX_PTS], lz[BRIDGE_WALL_MAX_PTS];
+        float rx_arr[BRIDGE_WALL_MAX_PTS], ry_arr[BRIDGE_WALL_MAX_PTS], rz_arr[BRIDGE_WALL_MAX_PTS];
+        for (int k = 0; k < cnt; k++) {
+            const RoadExtraPt *pt = &st->pts[k];
+            float rvx = -cosf(pt->yaw);
+            float rvz =  sinf(pt->yaw);
+            float edge = pt->half_width + 0.25f;
+            lx[k]     = pt->pos[0] - rvx * edge;
+            ly[k]     = pt->pos[1];
+            lz[k]     = pt->pos[2] - rvz * edge;
+            rx_arr[k] = pt->pos[0] + rvx * edge;
+            ry_arr[k] = pt->pos[1];
+            rz_arr[k] = pt->pos[2] + rvz * edge;
+        }
+        build_and_draw_bridge_wall(&glistp, frame_idx, &wall_cursor, lx, ly, lz, cnt, truck, atmos, cam_pos);
+        build_and_draw_bridge_wall(&glistp, frame_idx, &wall_cursor, rx_arr, ry_arr, rz_arr, cnt, truck, atmos, cam_pos);
+    }
+
+    gSPSetGeometryMode(glistp++, G_CULL_BACK);
 
     *gp = glistp;
 }

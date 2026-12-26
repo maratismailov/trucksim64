@@ -4,7 +4,7 @@
 #include "gen_assets.h"
 #include <math.h>
 
-#define MAX_SCENE_MATS 128
+#define MAX_SCENE_MATS 224
 
 typedef enum {
     MDL_TRACTOR = 0,
@@ -17,8 +17,6 @@ typedef enum {
     MDL_POLE,
     MDL_BARN,
     MDL_GUARDRAIL,
-    MDL_OVERPASS,
-    MDL_INTERSECTION,
     MDL_GANTRY,
     MDL_GAS_STATION,
     MDL_SIGN_GAS,
@@ -26,6 +24,10 @@ typedef enum {
     MDL_TRAFFIC_CAR,
     MDL_TRAFFIC_VAN,
     MDL_TRAFFIC_TRUCK,
+    MDL_BRIDGE_PIER,
+    MDL_CHEVRON_WALL,
+    MDL_SIGN_TURN,
+    MDL_TRAFFIC_LIGHT,
     MDL_COUNT
 } ModelId;
 
@@ -40,8 +42,6 @@ static const ModelMesh *const g_models[MDL_COUNT] = {
     [MDL_POLE]          = &mdl_pole,
     [MDL_BARN]          = &mdl_barn,
     [MDL_GUARDRAIL]     = &mdl_guardrail,
-    [MDL_OVERPASS]      = &mdl_overpass,
-    [MDL_INTERSECTION]  = &mdl_intersection,
     [MDL_GANTRY]        = &mdl_gantry,
     [MDL_GAS_STATION]   = &mdl_gas_station,
     [MDL_SIGN_GAS]      = &mdl_sign_gas,
@@ -49,6 +49,10 @@ static const ModelMesh *const g_models[MDL_COUNT] = {
     [MDL_TRAFFIC_CAR]   = &mdl_traffic_car,
     [MDL_TRAFFIC_VAN]   = &mdl_traffic_van,
     [MDL_TRAFFIC_TRUCK] = &mdl_traffic_truck,
+    [MDL_BRIDGE_PIER]   = &mdl_bridge_pier,
+    [MDL_CHEVRON_WALL]  = &mdl_chevron_wall,
+    [MDL_SIGN_TURN]     = &mdl_sign_turn,
+    [MDL_TRAFFIC_LIGHT] = &mdl_traffic_light,
 };
 
 static Mtx     g_mats[FB_COUNT][MAX_SCENE_MATS] __attribute__((aligned(16)));
@@ -72,13 +76,13 @@ static int depth_to_fog_pos(float z_m) {
     return pos;
 }
 
-static void draw_instance(
+static void draw_instance_xyz(
     Gfx **gp,
     int frame_idx,
     ModelId id,
     float px, float py, float pz,
     float pitch, float yaw,
-    float scale
+    float sx, float sy_scale, float sz
 ) {
     if (g_mat_cursor >= MAX_SCENE_MATS) return;
     Mtx *m = &g_mats[frame_idx][g_mat_cursor++];
@@ -97,9 +101,9 @@ static void draw_instance(
     float uz = fx * ly - fy * lx;
 
     float mf[4][4] = {
-        { lx * scale, ly * scale, lz * scale, 0.0f },
-        { ux * scale, uy * scale, uz * scale, 0.0f },
-        { fx * scale, fy * scale, fz * scale, 0.0f },
+        { lx * sx,       ly * sx,       lz * sx,       0.0f },
+        { ux * sy_scale, uy * sy_scale, uz * sy_scale, 0.0f },
+        { fx * sz,       fy * sz,       fz * sz,       0.0f },
         { px * WORLD_SCALE, py * WORLD_SCALE, pz * WORLD_SCALE, 1.0f }
     };
     guMtxF2L(mf, m);
@@ -141,6 +145,17 @@ static void draw_instance(
     }
 
     *gp = glistp;
+}
+
+static inline void draw_instance(
+    Gfx **gp,
+    int frame_idx,
+    ModelId id,
+    float px, float py, float pz,
+    float pitch, float yaw,
+    float scale
+) {
+    draw_instance_xyz(gp, frame_idx, id, px, py, pz, pitch, yaw, scale, scale, scale);
 }
 
 void scene_draw(Gfx **gp, int frame_idx, const GameState *g, const float cam_pos[3]) {
@@ -200,10 +215,52 @@ void scene_draw(Gfx **gp, int frame_idx, const GameState *g, const float cam_pos
         t->trailer_pos[0], t->trailer_pos[1], t->trailer_pos[2],
         t->trailer_pitch, t->trailer_yaw, 1.0f);
 
-    float max_prop_dist_sq = (a->fog_far + 20.0f) * (a->fog_far + 20.0f);
-
-    /* 2. Roadside props, gas stations, signs, and delivery depot */
+    float max_prop_dist_sq = (a->fog_far + 24.0f) * (a->fog_far + 24.0f);
     const RoadWindow *rw = &g->road;
+
+    /* 2. Interchange bridge piers & intersection signals/barricades/signs (high priority) */
+    for (int i = 0; i < rw->bridge_pier_count; i++) {
+        const RoadBridgePier *bp = &rw->bridge_piers[i];
+        float dx = bp->pos[0] - cam_pos[0];
+        float dz = bp->pos[2] - cam_pos[2];
+        if (dx * dx + dz * dz > max_prop_dist_sq) continue;
+        draw_instance_xyz(&glistp, frame_idx, MDL_BRIDGE_PIER,
+            bp->pos[0], bp->pos[1], bp->pos[2],
+            0.0f, bp->yaw, 1.0f, bp->height, 1.0f);
+    }
+
+    for (int i = 0; i < rw->extra_prop_count; i++) {
+        const RoadExtraProp *ep = &rw->extra_props[i];
+        float dx = ep->pos[0] - cam_pos[0];
+        float dz = ep->pos[2] - cam_pos[2];
+        if (dx * dx + dz * dz > max_prop_dist_sq) continue;
+        ModelId mid = MDL_SIGN_TURN;
+        switch (ep->kind) {
+            case EXTRA_PROP_TRAFFIC_LIGHT: mid = MDL_TRAFFIC_LIGHT; break;
+            case EXTRA_PROP_CHEVRON_WALL:  mid = MDL_CHEVRON_WALL;  break;
+            case EXTRA_PROP_SIGN_TURN:     mid = MDL_SIGN_TURN;     break;
+            case EXTRA_PROP_GANTRY:        mid = MDL_GANTRY;        break;
+        }
+        draw_instance_xyz(&glistp, frame_idx, mid,
+            ep->pos[0], ep->pos[1], ep->pos[2],
+            0.0f, ep->yaw, ep->scale_x, ep->scale_y, 1.0f);
+    }
+
+    /* 3. Lively multi-lane ETS2 Traffic (sedans, delivery vans, cargo trucks) */
+    if (g->screen != SCREEN_GARAGE) {
+        for (int i = 0; i < TRAFFIC_MAX_CARS; i++) {
+            const TrafficCar *c = &g->traffic.cars[i];
+            if (!c->active || !c->visible) continue;
+            ModelId mid = MDL_TRAFFIC_CAR;
+            if (c->kind == TRAFFIC_VAN)   mid = MDL_TRAFFIC_VAN;
+            if (c->kind == TRAFFIC_TRUCK) mid = MDL_TRAFFIC_TRUCK;
+            draw_instance(&glistp, frame_idx, mid,
+                c->world_pos[0], c->world_pos[1], c->world_pos[2],
+                c->world_pitch, c->world_yaw, 1.0f);
+        }
+    }
+
+    /* 4. Roadside props, gas stations, gantries, signs, and delivery depot */
     for (int i = 0; i < ROAD_WINDOW_COUNT; i++) {
         const RoadSample *s = &rw->samples[i];
         float dx = s->pos[0] - cam_pos[0];
@@ -213,43 +270,34 @@ void scene_draw(Gfx **gp, int frame_idx, const GameState *g, const float cam_pos
 
         float rx = -cosf(s->yaw);
         float rz =  sinf(s->yaw);
+        float hw = s->half_width;
 
         if (s->is_gas_station) {
-            float lat = ROAD_HALF_WIDTH + ROAD_PULLOUT_EXTRA * 0.62f;
+            float lat = hw + ROAD_PULLOUT_EXTRA * 0.62f;
             draw_instance(&glistp, frame_idx, MDL_GAS_STATION,
                 s->pos[0] + rx * lat, s->pos[1], s->pos[2] + rz * lat,
                 0.0f, s->yaw + 3.14159265f, 1.0f);
         }
 
         if (s->is_gas_sign) {
-            float lat = ROAD_HALF_WIDTH + 2.2f;
+            float lat = hw + 2.2f;
             draw_instance(&glistp, frame_idx, MDL_SIGN_GAS,
                 s->pos[0] + rx * lat, s->pos[1], s->pos[2] + rz * lat,
                 0.0f, s->yaw, 1.0f);
         }
 
         if (s->is_depot_end) {
-            draw_instance(&glistp, frame_idx, MDL_DEPOT_ARCH,
+            float sx = (hw + 1.6f) / 6.6f;
+            draw_instance_xyz(&glistp, frame_idx, MDL_DEPOT_ARCH,
                 s->pos[0], s->pos[1], s->pos[2],
-                0.0f, s->yaw, 1.0f);
-        }
-
-        if (s->is_overpass) {
-            draw_instance(&glistp, frame_idx, MDL_OVERPASS,
-                s->pos[0], s->pos[1], s->pos[2],
-                0.0f, s->yaw, 1.0f);
-        }
-
-        if (s->is_intersection) {
-            draw_instance(&glistp, frame_idx, MDL_INTERSECTION,
-                s->pos[0], s->pos[1], s->pos[2],
-                0.0f, s->yaw, 1.0f);
+                0.0f, s->yaw, sx, 1.0f, 1.0f);
         }
 
         if (s->is_gantry) {
-            draw_instance(&glistp, frame_idx, MDL_GANTRY,
+            float sx = (hw + 1.6f) / 6.6f;
+            draw_instance_xyz(&glistp, frame_idx, MDL_GANTRY,
                 s->pos[0], s->pos[1], s->pos[2],
-                0.0f, s->yaw, 1.0f);
+                0.0f, s->yaw, sx, 1.05f, 1.0f);
         }
 
         if (i < ROAD_WINDOW_BACK - 1) continue;
@@ -276,20 +324,6 @@ void scene_draw(Gfx **gp, int frame_idx, const GameState *g, const float cam_pos
                 default: continue;
             }
             draw_instance(&glistp, frame_idx, mid, px, py, pz, prop_pitch, prop_yaw, pr->scale);
-        }
-    }
-
-    /* 3. Lively ETS2 Traffic (sedans, delivery vans, cargo trucks) */
-    if (g->screen != SCREEN_GARAGE) {
-        for (int i = 0; i < TRAFFIC_MAX_CARS; i++) {
-            const TrafficCar *c = &g->traffic.cars[i];
-            if (!c->active || !c->visible) continue;
-            ModelId mid = MDL_TRAFFIC_CAR;
-            if (c->kind == TRAFFIC_VAN)   mid = MDL_TRAFFIC_VAN;
-            if (c->kind == TRAFFIC_TRUCK) mid = MDL_TRAFFIC_TRUCK;
-            draw_instance(&glistp, frame_idx, mid,
-                c->world_pos[0], c->world_pos[1], c->world_pos[2],
-                c->world_pitch, c->world_yaw, 1.0f);
         }
     }
 

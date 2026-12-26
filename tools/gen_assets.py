@@ -43,7 +43,7 @@ def generate_textures():
     W = H = 32
     textures = {}
 
-    # 1. Road asphalt (32x32)
+    # 1. Road asphalt — 2-lane regional road (32x32)
     road = []
     for y in range(H):
         for x in range(W):
@@ -60,6 +60,120 @@ def generate_textures():
                 r, g, b = 216, 178, 72
             road.append(rgba5551(r, g, b))
     textures["road_asphalt"] = road
+
+    # 1b. Road 4-lane divided highway (2 lanes per direction, 32x32)
+    road4 = []
+    for y in range(H):
+        for x in range(W):
+            n = (px_hash(x, y, 41) % 13) - 6
+            base = 44 + n
+            r, g, b = base, base + 2, base + 6
+            if x in (1, 30):
+                r, g, b = 205 + n // 2, 208 + n // 2, 212 + n // 2
+            elif x in (15, 16):
+                # Solid double-yellow / amber highway center divider
+                r, g, b = 224 + n // 3, 178 + n // 3, 56
+            elif x in (8, 23) and (y % 16) < 8:
+                # Crisp white dashed lane dividers (2 lanes each side)
+                r, g, b = 210 + n // 2, 214 + n // 2, 218 + n // 2
+            elif x in (4, 5, 11, 12, 19, 20, 26, 27):
+                r -= 5
+                g -= 5
+                b -= 5
+            road4.append(rgba5551(r, g, b))
+    textures["road_4lane"] = road4
+
+    # 1c. Road 6-lane busy motorway (3 lanes per direction, 32x32)
+    road6 = []
+    for y in range(H):
+        for x in range(W):
+            n = (px_hash(x, y, 61) % 13) - 6
+            base = 42 + n
+            r, g, b = base, base + 3, base + 7
+            if x in (0, 1, 30, 31):
+                r, g, b = 208 + n // 2, 210 + n // 2, 214 + n // 2
+            elif x in (15, 16):
+                # Bold concrete-grey + amber motorway median strip
+                r, g, b = (224, 182, 62) if ((y % 8) < 6) else (142, 146, 152)
+            elif x in (5, 10, 21, 26) and (y % 16) < 7:
+                # Crisp white dashed lane dividers (3 lanes each side)
+                r, g, b = 212 + n // 2, 216 + n // 2, 220 + n // 2
+            elif x in (3, 8, 13, 18, 23, 28):
+                r -= 5
+                g -= 5
+                b -= 5
+            road6.append(rgba5551(r, g, b))
+    textures["road_6lane"] = road6
+
+    # 1d. Road interchange ramp / loop asphalt (32x32)
+    ramp = []
+    for y in range(H):
+        for x in range(W):
+            n = (px_hash(x, y, 71) % 13) - 6
+            base = 50 + n
+            r, g, b = base, base + 2, base + 4
+            if x in (1, 2):
+                # Left edge: high-contrast amber/white motorway ramp edge
+                r, g, b = 224, 184, 66
+            elif x in (29, 30):
+                # Right edge: crisp solid white ramp line
+                r, g, b = 212, 216, 220
+            elif x in (15, 16) and (y % 16) < 6:
+                # Subtle dashed lane guide for 2-lane / wide ramps
+                r, g, b = 154 + n // 2, 158 + n // 2, 164 + n // 2
+            elif x in (8, 9, 22, 23):
+                r -= 5
+                g -= 5
+                b -= 5
+            ramp.append(rgba5551(r, g, b))
+    textures["road_ramp"] = ramp
+
+    # 1e. Concrete bridge deck parapet & viaduct side girder (32x32)
+    bridge = []
+    for y in range(H):
+        for x in range(W):
+            n = (px_hash(x, y, 81) % 13) - 6
+            if y < 6:
+                # Galvanized top guardrail bar
+                r, g, b = 190 + n, 194 + n, 198 + n
+            elif y < 14:
+                # Light concrete parapet wall with vertical panel joints
+                seam = -16 if (x % 8 == 0) else 0
+                r, g, b = 166 + n + seam, 168 + n + seam, 170 + n + seam
+            elif y < 22:
+                # Shadowed concrete bridge deck beam
+                seam = -12 if (x % 16 == 0) else 0
+                r, g, b = 128 + n + seam, 130 + n + seam, 134 + n + seam
+            else:
+                # Dark concrete girder underside
+                r, g, b = 88 + n, 90 + n, 94 + n
+            bridge.append(rgba5551(r, g, b))
+    textures["road_bridge"] = bridge
+
+    # 1f. Chevron & directional turn/exit sign texture (32x32)
+    chevron = []
+    for y in range(H):
+        for x in range(W):
+            if y < 16:
+                # Bold yellow & black chevron stripes pointing right (>)
+                dy = abs(y - 8)
+                band = ((x - dy) // 5) % 2
+                if band == 0:
+                    r, g, b = 244, 194, 42
+                else:
+                    r, g, b = 32, 34, 38
+            elif y < 26:
+                # Blue European directional arrow sign board
+                r, g, b = 26, 86, 168
+                if x in (1, 30) or y in (16, 25):
+                    r, g, b = 236, 240, 244
+                elif (y in (20, 21) and 6 <= x <= 24) or (abs(y - 20) <= (26 - x) and 18 <= x <= 26):
+                    r, g, b = 244, 246, 248
+            else:
+                # Galvanized steel post
+                r, g, b = 122, 126, 132
+            chevron.append(rgba5551(r, g, b))
+    textures["sign_turn"] = chevron
 
     # 2. Northern shoulder / gravel + mossy pine forest floor (32x32)
     shoulder = []
@@ -944,6 +1058,53 @@ def generate_models():
         for wx in (-1.10, 1.10):
             m.add_box(wx, 0.46, wz, 0.34, 0.92, 0.92, k_wheel)
     models["traffic_truck"] = ("traffic_truck", m)
+
+    # 20. Concrete Bridge Pier (unit height 1.0m on Y -> scaled to exact clearance in scene.c)
+    m = MeshBuilder()
+    bp_conc = {"all": (0.04, 0.22, 0.96, 0.66)}
+    bp_dark = {"all": (0.04, 0.72, 0.96, 0.96)}
+    m.add_box(0.0, 0.50, 0.0, 1.35, 1.00, 1.35, bp_conc)
+    m.add_box(0.0, 0.93, 0.0, 2.20, 0.14, 1.65, bp_dark)
+    m.add_box(0.0, 0.06, 0.0, 1.85, 0.12, 1.85, bp_dark)
+    models["bridge_pier"] = ("road_bridge", m)
+
+    # 21. Wide T-Junction / Sharp Curve Chevron Barricade Board
+    m = MeshBuilder()
+    ch_face = {"all": (0.02, 0.02, 0.98, 0.46)}
+    ch_post = {"all": (0.08, 0.84, 0.92, 0.98)}
+    m.add_box(0.0, 1.75, 0.0, 9.0, 1.45, 0.22, ch_face)
+    for px in (-3.6, 0.0, 3.6):
+        m.add_box(px, 0.95, 0.0, 0.22, 1.9, 0.22, ch_post)
+    models["chevron_wall"] = ("sign_turn", m)
+
+    # 22. Roadside Advance Turn / Exit Directional Sign
+    m = MeshBuilder()
+    st_blue = {"all": (0.02, 0.52, 0.98, 0.78)}
+    st_chev = {"all": (0.02, 0.02, 0.98, 0.46)}
+    st_post = {"all": (0.08, 0.84, 0.92, 0.98)}
+    m.add_box(-0.9, 1.6, 0.0, 0.20, 3.2, 0.20, st_post)
+    m.add_box( 0.9, 1.6, 0.0, 0.20, 3.2, 0.20, st_post)
+    m.add_box( 0.0, 3.3, 0.0, 2.8, 1.5, 0.18, st_blue)
+    m.add_box( 0.0, 4.3, 0.0, 2.8, 0.55, 0.18, st_chev)
+    models["sign_turn"] = ("sign_turn", m)
+
+    # 23. Standalone Intersection Traffic Light Mast Arm (placed at roadside corners)
+    m = MeshBuilder()
+    tl_pole  = {"all": (0.06, 0.54, 0.44, 0.72)}
+    tl_box   = {"all": (0.56, 0.54, 0.94, 0.72)}
+    tl_green = {"all": (0.06, 0.78, 0.30, 0.96)}
+    tl_amber = {"all": (0.36, 0.78, 0.62, 0.96)}
+    tl_red   = {"all": (0.70, 0.78, 0.94, 0.96)}
+    m.add_box(0.0, 3.0, 0.0, 0.28, 6.0, 0.28, tl_pole)
+    m.add_box(2.4, 5.8, 0.0, 4.8, 0.22, 0.22, tl_pole)
+    # Signal head facing approaching traffic (-Z)
+    m.add_box(3.4, 5.35, -0.05, 0.56, 1.30, 0.42, tl_box)
+    m.add_box(3.4, 5.02, -0.30, 0.34, 0.34, 0.08, tl_green)
+    m.add_box(3.4, 5.62, -0.30, 0.30, 0.26, 0.08, tl_amber)
+    # Secondary pole-mounted signal head
+    m.add_box(0.0, 3.7, -0.25, 0.44, 1.05, 0.44, tl_box)
+    m.add_box(0.0, 3.95, -0.50, 0.30, 0.30, 0.08, tl_red)
+    models["traffic_light"] = ("intersection", m)
 
     return models
 
